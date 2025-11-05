@@ -10,6 +10,7 @@ import './utils/escuchaSupa.js';
 import mensajeRoutes from './routes/mensajeRoutes.js';
 import telegramRoutes from './routes/telegramRoutes.js';
 import supaUsersRoutes from './routes/supaUsersRoutes.js';
+import whatsappRoutes from './routes/whatsappRoutes.js';
 
 dotenv.config();
 
@@ -75,6 +76,7 @@ import('./sockets/socketHandler.js').then(module => module.default(io));
 
 // Rutas
 app.use(mensajeRoutes(io));
+app.use(whatsappRoutes(io));
 app.use(telegramRoutes);
 app.use(supaUsersRoutes);
 

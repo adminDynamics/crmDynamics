@@ -4,7 +4,7 @@ import { useEffect, useState, useCallback } from "react"
 import { io, type Socket } from "socket.io-client"
 import { loadHistoricalMessages } from "@/lib/supabase"
 import { detectMessageFormat, generateTempId } from "@/lib/utils"
-import type { Message, Conversation, SupabaseMessage } from "@/types/messages"
+import type { Message, Conversation, SupabaseMessage, MessageType } from "@/types/messages"
 
 export function useSocket() {
   const [socket, setSocket] = useState<Socket | null>(null)
@@ -185,29 +185,84 @@ export function useSocket() {
     }
   }, [])
 
-  const sendTelegramMessage = useCallback(
-    async (chatId: string, mensaje: string, conversationId: string, userId: string) => {
+  const sendMessage = useCallback(
+    async (
+      chatIdOrPayload:
+        | string
+        | {
+            mensaje: string
+            tipo?: MessageType
+            userId?: string
+            conversationId?: string
+            chatId?: string
+          },
+      mensaje?: string,
+      conversationId?: string,
+      userId?: string,
+    ) => {
+      if (typeof chatIdOrPayload === "object") {
+        const payload = chatIdOrPayload
+        const localMessage: Message = {
+          id: generateTempId(),
+          mensaje: payload.mensaje,
+          tipo: payload.tipo ?? "cliente",
+          formato: detectMessageFormat(payload.mensaje),
+          userId: payload.userId ?? "Usuario",
+          conversationId: payload.conversationId ?? "test-conversation",
+          chatId: payload.chatId,
+          timestamp: new Date(),
+        }
+
+        const socketPayload = {
+          tipo: localMessage.tipo,
+          formato: localMessage.formato,
+          message: localMessage.mensaje,
+          user_id: localMessage.userId,
+          conversation_id: localMessage.conversationId,
+          chat_id: localMessage.chatId,
+          timestamp: localMessage.timestamp.toISOString(),
+        }
+        if (socket && socket.connected) {
+          socket.emit("mensaje", socketPayload)
+        }
+
+        setMessages((prev) => [...prev, localMessage])
+        return { success: true }
+      }
+
+      const chatId = chatIdOrPayload
+      if (!mensaje || !conversationId || !userId) {
+        return { success: false, error: "Datos insuficientes" }
+      }
+
+      const isWhatsapp = chatId.startsWith("whatsapp:")
+      const endpoint = isWhatsapp
+        ? "https://crmdynamics.onrender.com/api/whatsapp/send"
+        : "https://crmdynamics.onrender.com/api/responderTelegram"
+
+      const payload = isWhatsapp
+        ? { chatId, mensaje, conversationId, userId }
+        : { chatId, mensaje }
+
       try {
-        const response = await fetch("https://crmdynamics.onrender.com/api/responderTelegram", {
+        const response = await fetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chatId, mensaje }),
+          body: JSON.stringify(payload),
         })
 
         if (response.ok) {
-          // Crear mensaje local para mostrar en el CRM
           const localMessage: Message = {
-            id: generateTempId(), // ID temporal hasta que Supabase genere el real
+            id: generateTempId(),
             mensaje: mensaje,
             tipo: "encargado",
-            formato: "texto", // Los mensajes del bot son siempre texto por ahora
+            formato: "texto",
             userId: userId,
             conversationId: conversationId,
             chatId: chatId,
             timestamp: new Date(),
           }
 
-          // Emitir al backend vía WebSocket con el mismo formato que se reciben
           const socketPayload = {
             tipo: "encargado",
             formato: "texto",
@@ -221,12 +276,12 @@ export function useSocket() {
             socket.emit("mensaje", socketPayload)
           }
 
-          // Agregar al estado (se unificará automáticamente con la conversación existente)
           setMessages((prev) => [...prev, localMessage])
 
           return { success: true }
         } else {
-          return { success: false, error: `Error ${response.status}` }
+          const errorMessage = await response.text().catch(() => `Error ${response.status}`)
+          return { success: false, error: errorMessage }
         }
       } catch (error) {
         return { success: false, error: "Error de conexión" }
@@ -248,7 +303,7 @@ export function useSocket() {
     isConnected,
     connectionError,
     isLoadingHistory,
-    sendTelegramMessage,
+    sendMessage,
     getConversation,
   }
 }

@@ -22,7 +22,7 @@ export function ChatPanel({ conversationId, onBack }: ChatPanelProps) {
   const [summary, setSummary] = useState<string | null>(null)
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
-  const { getConversation, sendTelegramMessage, isConnected, conversations, messages } = useSocket()
+  const { getConversation, sendMessage, isConnected, conversations, messages } = useSocket()
 
   const conversation = conversationId ? getConversation(conversationId) : null
 
@@ -98,7 +98,7 @@ export function ChatPanel({ conversationId, onBack }: ChatPanelProps) {
         return
       }
 
-      const result = await sendTelegramMessage(chatId, message, conversation.conversationId, conversation.userId)
+      const result = await sendMessage(chatId, message, conversation.conversationId, conversation.userId)
 
       if (result.success) {
         setMessage("")
