@@ -24,10 +24,10 @@ function computeDedupeKey({ chatId, conversationId, mensaje, tipo, messageId, ev
   return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
 }
 
-function getRequestId(req) {
+export function getRequestId(req) {
   return (
-    req.headers['x-request-id'] ||
-    req.headers['x-correlation-id'] ||
+    req?.headers?.['x-request-id'] ||
+    req?.headers?.['x-correlation-id'] ||
     `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
   );
 }
@@ -40,6 +40,171 @@ function cleanupProcessed() {
   const now = Date.now();
   for (const [key, lastAt] of processedKeys.entries()) {
     if (now - lastAt > PROCESSED_TTL_MS) processedKeys.delete(key);
+  }
+}
+
+function detectFormato(mensaje, formato) {
+  if (formato) return formato;
+  if (typeof mensaje !== 'string') return 'texto';
+
+  if (mensaje.startsWith('http') && mensaje.includes('.oga')) return 'audio';
+  if (mensaje.startsWith('http') && mensaje.match(/\.(jpg|jpeg|png|webp)/i)) return 'imagen';
+  if (mensaje.startsWith('http') && mensaje.match(/\.(pdf|docx?|xlsx?|pptx?)/i)) return 'documento';
+  if (mensaje.startsWith('http')) return 'archivo';
+  return 'texto';
+}
+
+export async function processIncomingMessage(io, payload, context = {}) {
+  let {
+    tipo,
+    mensaje,
+    userId,
+    conversationId,
+    chatId,
+    timestamp,
+    formato,
+    messageId,
+  } = payload || {};
+
+  const { requestId = getRequestId(), eventId = null, source = 'generic' } = context;
+
+  if (!tipo || !mensaje || !userId || !chatId) {
+    const error = new Error('Faltan datos: tipo, mensaje, userId o chatId');
+    error.statusCode = 400;
+    throw error;
+  }
+
+  conversationId = limpiarConversationId(conversationId);
+  formato = detectFormato(mensaje, formato);
+
+  const nuevoMensaje = {
+    tipo,
+    formato,
+    message: mensaje,
+    user_id: userId,
+    conversation_id: conversationId || null,
+    chat_id: chatId,
+    timestamp: timestamp ? new Date(timestamp) : new Date(),
+  };
+
+  const dedupeKey = computeDedupeKey({
+    chatId,
+    conversationId,
+    mensaje,
+    tipo,
+    messageId,
+    eventId,
+  });
+
+  const now = Date.now();
+  const info = recentRequests.get(dedupeKey) || { count: 0, firstAt: now, lastAt: now };
+  info.count += 1;
+  info.lastAt = now;
+  recentRequests.set(dedupeKey, info);
+  cleanupRecent();
+
+  console.log('🛬 [IN] processIncomingMessage', {
+    requestId,
+    source,
+    eventId,
+    messageId: messageId || null,
+    dedupeKey,
+    occurrencesInLastMinute: info.count,
+    body: {
+      tipo,
+      formato,
+      userId,
+      chatId,
+      conversationId,
+      timestamp,
+      mensajePreview: typeof mensaje === 'string' ? mensaje.slice(0, 120) : null,
+    },
+  });
+
+  const alreadyProcessedAt = processedKeys.get(dedupeKey);
+  if (alreadyProcessedAt && now - alreadyProcessedAt < PROCESSED_TTL_MS) {
+    console.warn('⚠️ Duplicado detectado, se omite insert/WS', {
+      requestId,
+      dedupeKey,
+      ageMs: now - alreadyProcessedAt,
+    });
+
+    return {
+      success: true,
+      message: 'Duplicado reciente ignorado',
+      duplicate: true,
+      meta: {
+        requestId,
+        eventId,
+        messageId: messageId || null,
+        dedupeKey,
+        occurrencesInLastMinute: recentRequests.get(dedupeKey)?.count || 1,
+      },
+    };
+  }
+
+  try {
+    console.log('📝 [DB] Insert intento -> messages', { requestId, dedupeKey, source });
+    const { data, error } = await supabase
+      .from('messages')
+      .insert([nuevoMensaje])
+      .select('id, timestamp, chat_id');
+
+    if (error) {
+      console.error('❌ [DB] Insert error -> messages', {
+        requestId,
+        dedupeKey,
+        source,
+        error: error.message,
+      });
+      const err = new Error('Error al guardar el mensaje');
+      err.statusCode = 500;
+      err.details = error.message;
+      err.meta = { requestId, dedupeKey };
+      throw err;
+    }
+
+    processedKeys.set(dedupeKey, Date.now());
+    cleanupProcessed();
+
+    ultimoMensaje = nuevoMensaje;
+    console.log('📡 [WS] Emisión -> mensaje', JSON.stringify(nuevoMensaje, null, 2));
+    io.emit('mensaje', nuevoMensaje);
+
+    console.log('✅ [DB] Insert ok -> messages', {
+      requestId,
+      dedupeKey,
+      source,
+      inserted: data,
+    });
+
+    return {
+      success: true,
+      message: 'Mensaje procesado correctamente',
+      duplicate: false,
+      meta: {
+        requestId,
+        eventId,
+        messageId: messageId || null,
+        dedupeKey,
+        occurrencesInLastMinute: recentRequests.get(dedupeKey)?.count || 1,
+      },
+      record: nuevoMensaje,
+      supabase: data,
+    };
+  } catch (err) {
+    console.error('❌ [DB] Excepción al guardar en Supabase:', {
+      requestId,
+      dedupeKey,
+      source,
+      error: err.message || err,
+    });
+
+    if (!err.statusCode) {
+      err.statusCode = 500;
+    }
+
+    throw err;
   }
 }
 
@@ -56,131 +221,45 @@ export const recibirMensaje = (io) => async (req, res) => {
   const requestId = getRequestId(req);
   const eventId = req.headers['x-bp-event-id'] || req.headers['x-event-id'] || null;
 
-  if (!tipo || !mensaje || !userId || !chatId) {
-    return res.status(400).json({
-      success: false,
-      message: 'Faltan datos: tipo, mensaje, userId o chatId',
-    });
-  }
-
-  conversationId = limpiarConversationId(conversationId);
-
-  // Si no viene 'formato' explícito desde el request, lo detectamos
-  if (!formato) {
-    if (mensaje.startsWith('http') && mensaje.includes('.oga')) formato = 'audio';
-    else if (mensaje.startsWith('http') && mensaje.match(/\.(jpg|jpeg|png|webp)/i)) formato = 'imagen';
-    else if (mensaje.startsWith('http') && mensaje.match(/\.(pdf|docx?|xlsx?|pptx?)/i)) formato = 'documento';
-    else if (mensaje.startsWith('http')) formato = 'archivo';
-    else formato = 'texto';
-  }
-
-  const nuevoMensaje = {
-    tipo,
-    formato,
-    message: mensaje,
-    user_id: userId,
-    conversation_id: conversationId || null,
-    chat_id: chatId,
-    timestamp: timestamp ? new Date(timestamp) : new Date()
-  };
-
-  // Logging de request entrante con clave de deduplicación
-  const dedupeKey = computeDedupeKey({
-    chatId,
-    conversationId,
-    mensaje,
-    tipo,
-    messageId,
-    eventId,
-  });
-  const now = Date.now();
-  const info = recentRequests.get(dedupeKey) || { count: 0, firstAt: now, lastAt: now };
-  info.count += 1;
-  info.lastAt = now;
-  recentRequests.set(dedupeKey, info);
-  cleanupRecent();
-
-  console.log('🛬 [IN] /api/recibirMensaje', {
-    requestId,
-    eventId,
-    messageId: messageId || null,
-    dedupeKey,
-    occurrencesInLastMinute: info.count,
-    body: {
-      tipo,
-      formato,
-      userId,
-      chatId,
-      conversationId,
-      timestamp,
-      mensajePreview: typeof mensaje === 'string' ? mensaje.slice(0, 120) : null,
-    },
-  });
-
-  // Evitar duplicados procesados recientemente (antes de DB/WS)
-  const alreadyProcessedAt = processedKeys.get(dedupeKey);
-  if (alreadyProcessedAt && now - alreadyProcessedAt < PROCESSED_TTL_MS) {
-    console.warn('⚠️ Duplicado detectado, se omite insert/WS', { requestId, dedupeKey, ageMs: now - alreadyProcessedAt });
-    return res.status(200).json({
-      success: true,
-      message: 'Duplicado reciente ignorado',
-      meta: {
-        requestId,
-        eventId,
-        messageId: messageId || null,
-        dedupeKey,
-        duplicate: true,
-        occurrencesInLastMinute: recentRequests.get(dedupeKey)?.count || 1,
-      }
-    });
-  }
-
   try {
-    console.log('📝 [DB] Insert intento -> messages', { requestId, dedupeKey });
-    const { data, error } = await supabase
-      .from('messages')
-      .insert([nuevoMensaje])
-      .select('id, timestamp, chat_id');
-    if (error) {
-      console.error('❌ [DB] Insert error -> messages', { requestId, dedupeKey, error: error.message });
-      return res.status(500).json({
-        success: false,
-        message: 'Error al guardar el mensaje',
-        error: error.message,
-        meta: { requestId, dedupeKey }
-      });
-    }
-
-    // Marcamos como procesado y emitimos por WebSocket SOLO tras insert exitoso
-    processedKeys.set(dedupeKey, Date.now());
-    cleanupProcessed();
-
-    ultimoMensaje = nuevoMensaje;
-    console.log('📡 [WS] Emisión -> mensaje', JSON.stringify(nuevoMensaje, null, 2));
-    io.emit('mensaje', nuevoMensaje);
-
-    console.log('✅ [DB] Insert ok -> messages', { requestId, dedupeKey, inserted: data });
+    const result = await processIncomingMessage(
+      io,
+      {
+        tipo,
+        mensaje,
+        userId,
+        conversationId,
+        chatId,
+        timestamp,
+        formato,
+        messageId,
+      },
+      {
+        requestId,
+        eventId,
+        source: 'api/recibirMensaje',
+      }
+    );
 
     return res.status(200).json({
       success: true,
-      message: 'Mensaje procesado correctamente',
-      meta: {
+      message: result.message,
+      meta: result.meta,
+    });
+  } catch (error) {
+    const statusCode = error.statusCode || 500;
+    const response = {
+      success: false,
+      message: error.message || 'Error procesando mensaje',
+      error: error.details || error.message,
+      meta: error.meta || {
         requestId,
         eventId,
         messageId: messageId || null,
-        dedupeKey,
-        duplicate: false,
-        occurrencesInLastMinute: recentRequests.get(dedupeKey)?.count || 1,
-      }
-    });
-  } catch (err) {
-    console.error('❌ [DB] Excepción al guardar en Supabase:', { requestId, dedupeKey, error: err.message || err });
-    return res.status(500).json({
-      success: false,
-      message: 'Excepción al guardar en Supabase',
-      error: err.message || String(err),
-      meta: { requestId, dedupeKey }
-    });
+      },
+    };
+
+    return res.status(statusCode).json(response);
   }
 };
 
